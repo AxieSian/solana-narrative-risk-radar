@@ -164,8 +164,7 @@ function render() {
     banner.innerHTML = `<div class="banner-inner">${esc(meta.mode === "sample" ? t("banner_sample") : t("banner_mixed"))}</div>`;
   }
   $("status").textContent =
-    `${t("updated")}: ${new Date(meta.fetched_at).toLocaleString()} · ` +
-    (meta.coingecko_key_configured ? t("key_on") + ` (${meta.coingecko_plan})` : t("key_off"));
+    `${t("updated")}: ${new Date(meta.fetched_at).toLocaleString()}`;
   $("fetched-at").textContent = `${t("updated")}: ${meta.fetched_at} (UTC)`;
 
   for (const key of ["categories", "solana_coins", "trending", "pools"]) {
