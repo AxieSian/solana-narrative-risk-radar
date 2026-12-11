@@ -90,23 +90,50 @@ FORCE_SAMPLE = os.environ.get("FORCE_SAMPLE_DATA", "").strip() in ("1", "true", 
 
 
 def fetch_json(url, headers=None):
-    """GET JSON with a small in-memory cache. Raises on any failure."""
+    """GET JSON with a small in-memory cache. Raises on any failure.
+
+    Retries transient failures (429 / 5xx / timeouts) with backoff, and
+    serves a recently cached real payload (<=15 min old) if the upstream
+    still fails, so one rate-limited request does not flip a whole
+    section to fictional sample data.
+    """
     now = time.time()
     hit = _cache.get(url)
     if hit and hit[0] > now:
         return hit[1]
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "long-tail-radar/0.1 (hackathon MVP)",
-            **(headers or {}),
-        },
-    )
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    _cache[url] = (now + CACHE_TTL, payload)
-    return payload
+    last_exc = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "long-tail-radar/0.1 (hackathon MVP)",
+                **(headers or {}),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            _cache[url] = (time.time() + CACHE_TTL, payload)
+            return payload
+        except Exception as exc:  # HTTPError, URLError, timeout, bad JSON
+            last_exc = exc
+            status = getattr(exc, "code", None)
+            if status is not None and status != 429 and status < 500:
+                break  # permanent client error: retrying will not help
+            if attempt < 2:
+                delay = 1.0 * (attempt + 1) ** 2  # 1s, then 4s
+                retry_after = None
+                hdrs = getattr(exc, "headers", None)
+                if hdrs is not None:
+                    try:
+                        retry_after = float(hdrs.get("Retry-After"))
+                    except (TypeError, ValueError):
+                        retry_after = None
+                time.sleep(min(retry_after or delay, 6.0))
+    if hit and hit[0] > now - 900:  # stale-if-error: real data, <=15 min old
+        return hit[1]
+    raise last_exc
 
 
 def cg_headers():
