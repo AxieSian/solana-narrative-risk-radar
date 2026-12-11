@@ -28,12 +28,14 @@ const I18N = {
     m_note: "The score only summarises these visible indicators. It cannot detect locked liquidity, mint/freeze authority, holder concentration or contract risk — check those separately before any decision.",
     loading: "Loading market & on-chain data…",
     load_error: "Could not load data from the local server.", retry: "Retry",
-    attribution_note: "Sample sections, when shown, are fictional and labelled SAMPLE.",
+    attribution_note: "CoinGecko sample sections, when shown, are fictional and labelled SAMPLE. The pools section never shows fictional data: it shows real data, labelled stale data, or an unavailable notice.",
     disclaimer: "For research and education only. Not financial advice. No buy/sell recommendations, no return promises. Crypto assets — especially brand-new pools — can go to zero. Do your own research.",
-    live: "● LIVE", sample: "⚠ SAMPLE DATA",
+    live: "● LIVE", sample: "⚠ SAMPLE DATA", stale: "◐ STALE DATA", unavailable: "○ UNAVAILABLE",
+    pools_unavailable: "Live new-pool data is temporarily unavailable (upstream rate limit). No fictional data is shown — please try again later.",
+    pools_stale_note: (when, mins) => `Showing real pool data fetched at ${when} (${mins} min ago). Upstream is rate-limited, so this is labelled STALE, not live.`,
     banner_sample: "⚠ SAMPLE DATA MODE — one or more sections below use fictional sample data (no CoinGecko API key, rate limit, or network issue). Sample numbers are invented for UI demonstration and are NOT market data.",
-    banner_mixed: "⚠ MIXED DATA — some sections are live, others fell back to fictional SAMPLE data (labelled per section). Never treat SAMPLE numbers as market data.",
-    updated: "Updated", key_on: "CoinGecko API key configured", key_off: "No CoinGecko API key configured (keyless attempt + sample fallback)",
+    banner_mixed: "⚠ MIXED DATA — sections are labelled individually: LIVE, STALE (real but older), UNAVAILABLE, or SAMPLE (fictional, CoinGecko sections only). Never treat SAMPLE numbers as market data.",
+    updated: "Updated", key_on: "CoinGecko API key configured", key_off: "No CoinGecko API key configured (keyless attempt + sample fallback for CoinGecko sections)",
     card_categories: "Categories tracked", card_categories_sub: "CoinGecko narrative rotation",
     card_sol_mcap: "Solana-ecosystem mcap (tracked)", card_sol_sub: "sum of listed coins",
     card_pools: "New Solana pools", card_pools_sub: "latest page from GeckoTerminal",
@@ -77,12 +79,14 @@ const I18N = {
     m_note: "分數只彙總這些可見指標，無法偵測流動性是否鎖定、mint/freeze 權限、持有人集中度或合約風險——做任何決定前請另外查證。",
     loading: "正在載入市場與鏈上數據…",
     load_error: "無法從本機伺服器載入數據。", retry: "重試",
-    attribution_note: "若出現範例區塊，內容皆為虛構並標示 SAMPLE。",
+    attribution_note: "CoinGecko 範例區塊若出現，內容皆為虛構並標示 SAMPLE。新池區塊永不顯示虛構數據：只顯示真實數據、標示為舊數據的真實快取，或無法取得的提示。",
     disclaimer: "僅供研究與教育用途，不是財務建議。沒有買賣推薦，也沒有收益保證。加密資產——尤其是全新池子——可能歸零。請自行研究（DYOR）。",
-    live: "● 即時數據", sample: "⚠ 範例數據",
+    live: "● 即時數據", sample: "⚠ 範例數據", stale: "◐ 舊數據（STALE）", unavailable: "○ 暫時無法取得",
+    pools_unavailable: "暫時無法取得即時新池數據（上游限流），請稍後再試。此處不顯示任何虛構數據。",
+    pools_stale_note: (when, mins) => `顯示 ${when} 取得的真實新池數據（約 ${mins} 分鐘前）。上游限流中，因此標示為舊數據（STALE），不是即時數據。`,
     banner_sample: "⚠ 範例數據模式——下方一個或多個區塊使用虛構範例數據（未設定 CoinGecko API key、觸發速率限制或網路問題）。範例數字僅供介面展示，不是市場數據。",
-    banner_mixed: "⚠ 混合數據——部分區塊為即時數據，部分退回虛構範例數據（各區塊有標示）。切勿把 SAMPLE 數字當成市場數據。",
-    updated: "更新時間", key_on: "已設定 CoinGecko API key", key_off: "未設定 CoinGecko API key（嘗試免 key 請求，失敗則用範例數據）",
+    banner_mixed: "⚠ 混合數據——各區塊分別標示：即時、舊數據（真實但較舊）、暫時無法取得，或範例（虛構，僅 CoinGecko 區塊）。切勿把 SAMPLE 數字當成市場數據。",
+    updated: "更新時間", key_on: "已設定 CoinGecko API key", key_off: "未設定 CoinGecko API key（CoinGecko 區塊嘗試免 key 請求，失敗則用範例數據）",
     card_categories: "追蹤類別數", card_categories_sub: "CoinGecko 板塊輪動",
     card_sol_mcap: "Solana 生態市值（追蹤範圍）", card_sol_sub: "列表幣種市值總和",
     card_pools: "Solana 新池數", card_pools_sub: "GeckoTerminal 最新一頁",
@@ -167,7 +171,7 @@ function render() {
   for (const key of ["categories", "solana_coins", "trending", "pools"]) {
     const badge = $("badge-" + key);
     const src = meta.sources[key];
-    badge.textContent = src === "live" ? t("live") : t("sample");
+    badge.textContent = t(src) || src;
     badge.className = "source-badge " + src;
   }
 
@@ -224,6 +228,25 @@ function renderCoins() {
 
 function renderPools() {
   if (!DATA) return;
+  const poolMeta = (DATA.meta && DATA.meta.pools) || {};
+  const note = $("pool-status");
+  if (poolMeta.status === "unavailable") {
+    note.textContent = t("pools_unavailable");
+    note.classList.remove("hidden");
+    $("pool-table").innerHTML =
+      `<thead><tr><th>${t("th_pool")}</th></tr></thead><tbody><tr><td>${esc(t("pools_unavailable"))}</td></tr></tbody>`;
+    $("pool-count").textContent = t("pools_showing")(0, 0);
+    return;
+  }
+  if (poolMeta.status === "stale" && poolMeta.fetched_at) {
+    const when = new Date(poolMeta.fetched_at).toLocaleString();
+    const mins = Math.max(1, Math.round((poolMeta.age_seconds || 0) / 60));
+    note.textContent = t("pools_stale_note")(when, mins);
+    note.classList.remove("hidden");
+  } else {
+    note.textContent = "";
+    note.classList.add("hidden");
+  }
   const q = $("pool-search").value.trim().toLowerCase();
   const minLiq = Number($("pool-min-liq").value || 0);
   const sort = $("pool-sort").value;
