@@ -9,9 +9,7 @@ Built for the CoinGecko × Superteam **Long Tail: Analytics, Data & Media**
 track. It is a research-triage tool — **not** a trading-signal product. There
 are no buy/sell recommendations and no return promises anywhere in the app.
 
-![Screenshot placeholder](docs/screenshot.png)
-<!-- TODO before submission: replace docs/screenshot.png with a real capture.
-     See "Screenshots" below. Do not ship the placeholder link broken. -->
+![Dashboard overview — live CoinGecko data, summary cards and narrative rotation](docs/screenshot-overview.png)
 
 ## What it shows
 
@@ -180,17 +178,13 @@ in the server process environment.
 
 ## Screenshots
 
-Before submitting, capture real screenshots (live mode, key configured):
+Captured from the live demo (CoinGecko API key configured, all sections
+"● LIVE"):
 
-1. Start the app, confirm the top banner is absent and section badges read
-   "● LIVE" (otherwise you are photographing sample data — don't).
-2. Capture: (a) full dashboard top incl. summary cards, (b) narrative chart,
-   (c) pool risk table after filtering min-liquidity to $10k, (d) the same
-   view toggled to 繁中.
-3. Save as `docs/screenshot.png` (main), `docs/screenshot-zh.png`, etc., and
-   update the image link at the top of this README. A short GIF of the
-   language toggle + pool filter is a nice extra.
-4. Check the capture contains no API key, wallet address, or personal info.
+- ![Overview](docs/screenshot-overview.png) — dashboard top with summary cards
+- ![Narrative rotation](docs/screenshot-narrative.png) — CoinGecko category chart
+- ![New-pool risk radar](docs/screenshot-pools.png) — pool risk table, min-liquidity filtered to $10k
+- ![繁體中文介面](docs/screenshot-zh.png) — Traditional Chinese UI
 
 ## Limitations
 
