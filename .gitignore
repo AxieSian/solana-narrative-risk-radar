@@ -1,0 +1,19 @@
+# Secrets — never commit a real API key
+.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Local screenshots / recordings (add curated ones under docs/ deliberately)
+*.mp4
+*.mov
