@@ -1,0 +1,18 @@
+# Render Blueprint — free-tier web service for the live demo.
+# The API key is entered in Render's dashboard (sync: false), never in git.
+services:
+  - type: web
+    name: solana-narrative-risk-radar
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python3 server.py"
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: COINGECKO_API_PLAN
+        value: pro
+      - key: COINGECKO_API_KEY
+        sync: false
+      - key: CACHE_TTL_SECONDS
+        value: "120"
