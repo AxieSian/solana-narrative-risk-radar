@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solana Narrative &amp; New-Pool Risk Radar</title>
+<meta name="description" content="Bilingual analytics dashboard: CoinGecko narrative rotation + Solana new-pool risk indicators. Research only, not financial advice.">
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='42' fill='none' stroke='%2314f195' stroke-width='8'/%3E%3Ccircle cx='50' cy='50' r='8' fill='%239945ff'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="42" fill="none" stroke="#14f195" stroke-width="7"/><circle cx="50" cy="50" r="26" fill="none" stroke="#9945ff" stroke-width="5" opacity=".7"/><circle cx="50" cy="50" r="7" fill="#14f195"/><line x1="50" y1="50" x2="82" y2="24" stroke="#14f195" stroke-width="5" stroke-linecap="round"/></svg>
+    <div>
+      <h1 data-i18n="title">Solana Narrative &amp; New-Pool Risk Radar</h1>
+      <p data-i18n="subtitle">CoinGecko narrative rotation × Solana on-chain new-pool risk — research triage, not trading signals.</p>
+    </div>
+  </div>
+  <div class="controls">
+    <div class="lang-toggle" role="group" aria-label="Language">
+      <button id="lang-en" class="active" type="button">EN</button>
+      <button id="lang-zh" type="button">繁中</button>
+    </div>
+    <button id="refresh" type="button" data-i18n="refresh">↻ Refresh</button>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden" role="alert"></div>
+<div id="status" class="status" aria-live="polite"></div>
+
+<main id="app" class="hidden">
+  <section class="cards" id="summary-cards" aria-label="Summary"></section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 data-i18n="narratives">Narrative rotation (CoinGecko categories)</h2>
+        <p class="hint" data-i18n="narratives_hint">24h market-cap change by category. Rotation describes where attention moved — it does not predict what happens next.</p>
+      </div>
+      <span class="source-badge" id="badge-categories"></span>
+    </div>
+    <div id="category-chart" class="bar-chart"></div>
+    <div class="table-wrap"><table id="category-table"></table></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 data-i18n="solana_coins">Solana ecosystem coins (CoinGecko)</h2>
+        <p class="hint" data-i18n="solana_coins_hint">Largest Solana-ecosystem assets by market cap, with 7-day sparklines.</p>
+      </div>
+      <span class="source-badge" id="badge-solana_coins"></span>
+    </div>
+    <input id="coin-search" class="search" type="search" data-i18n-ph="search_coins" placeholder="Search coins…">
+    <div class="table-wrap"><table id="coin-table"></table></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 data-i18n="trending">Trending searches (CoinGecko)</h2>
+        <p class="hint" data-i18n="trending_hint">What people are searching for right now. Attention is not endorsement.</p>
+      </div>
+      <span class="source-badge" id="badge-trending"></span>
+    </div>
+    <div id="trending-list" class="chips"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 data-i18n="pools">New Solana pools — risk radar (GeckoTerminal on-chain data)</h2>
+        <p class="hint" data-i18n="pools_hint">Freshly created Solana DEX pools scored by visible red flags: thin liquidity, very young age, churn, extreme swings. A lower score is NOT “safe”. Most new pools fail; treat every row as high-risk until independently verified.</p>
+      </div>
+      <span class="source-badge" id="badge-pools"></span>
+    </div>
+    <div class="filters">
+      <input id="pool-search" class="search" type="search" data-i18n-ph="search_pools" placeholder="Search pools / DEX…">
+      <label><span data-i18n="min_liq">Min liquidity</span>
+        <select id="pool-min-liq">
+          <option value="0">$0</option><option value="10000">$10k</option>
+          <option value="50000">$50k</option><option value="250000">$250k</option>
+        </select></label>
+      <label><span data-i18n="sort_by">Sort by</span>
+        <select id="pool-sort">
+          <option value="risk" data-i18n="sort_risk">Risk score (high → low)</option>
+          <option value="liquidity" data-i18n="sort_liq">Liquidity (high → low)</option>
+          <option value="age" data-i18n="sort_age">Age (newest first)</option>
+          <option value="volume" data-i18n="sort_vol">24h volume (high → low)</option>
+        </select></label>
+    </div>
+    <div class="table-wrap"><table id="pool-table"></table></div>
+    <p class="hint" id="pool-count"></p>
+  </section>
+
+  <section class="panel methodology">
+    <h2 data-i18n="methodology">How the risk score works</h2>
+    <ul>
+      <li data-i18n="m1">Liquidity (reserve in USD): under $5k adds 35 pts; under $25k adds 25; under $100k adds 12. Thin liquidity means exits can move price violently.</li>
+      <li data-i18n="m2">Pool age: under 2h adds 25 pts; under 12h adds 15; under 48h adds 7. New pools have no track record and are a common rug-pull venue.</li>
+      <li data-i18n="m3">Churn: 24h volume more than 3× liquidity adds 15 pts; more than 1× adds 7.</li>
+      <li data-i18n="m4">24h price swing: over ±100% adds 15 pts; over ±40% adds 9; over ±15% adds 4.</li>
+      <li data-i18n="m5">Transactions: fewer than 50 in 24h adds 10 pts; fewer than 200 adds 4.</li>
+    </ul>
+    <p class="hint" data-i18n="m_note">The score only summarises these visible indicators. It cannot detect locked liquidity, mint/freeze authority, holder concentration or contract risk — check those separately before any decision.</p>
+  </section>
+</main>
+
+<div id="loading" class="loading">
+  <div class="spinner" aria-hidden="true"></div>
+  <p data-i18n="loading">Loading market &amp; on-chain data…</p>
+</div>
+<div id="error" class="error hidden" role="alert">
+  <p data-i18n="load_error">Could not load data from the local server.</p>
+  <button id="retry" type="button" data-i18n="retry">Retry</button>
+</div>
+
+<footer>
+  <p><strong>Data provided by CoinGecko</strong> · On-chain pool data via <strong>GeckoTerminal</strong> (a CoinGecko product) · <span data-i18n="attribution_note">Sample sections, when shown, are fictional and labelled SAMPLE.</span></p>
+  <p data-i18n="disclaimer">For research and education only. Not financial advice. No buy/sell recommendations, no return promises. Crypto assets — especially brand-new pools — can go to zero. Do your own research.</p>
+  <p id="fetched-at" class="hint"></p>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
