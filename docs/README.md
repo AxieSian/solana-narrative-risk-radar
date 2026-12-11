@@ -1,11 +1,12 @@
-# Screenshots go here
+# Screenshots
 
-Capture in **live mode** (no SAMPLE banner, section badges read "● LIVE"):
+Captured from the live demo at
+https://solana-narrative-risk-radar.onrender.com/ (CoinGecko API key
+configured (pro), section badges read "● LIVE"):
 
-- `screenshot.png` — full dashboard top incl. summary cards (README hero)
-- `screenshot-zh.png` — same view toggled to 繁中
-- optional: `screenshot-pools.png` — pool risk table with min-liquidity filter
-- optional: short GIF of language toggle + pool filtering
+- `screenshot-overview.png` — dashboard top incl. summary cards (README hero)
+- `screenshot-narrative.png` — narrative-rotation chart
+- `screenshot-pools.png` — pool risk table with min-liquidity filter at $10k
+- `screenshot-zh.png` — Traditional Chinese UI
 
-Check every capture for API keys, wallet addresses, and personal info before
-committing. See the "Screenshots" section of the main README for details.
+No API keys, wallet addresses, or personal info appear in these captures.
