@@ -145,17 +145,25 @@ methodology section in the app repeats this table. The score cannot see
 locked liquidity, mint/freeze authority, holder concentration or contract
 risk — those must be checked separately.
 
-## Sample-data fallback (no fabricated "results")
+## Degradation policy (no fabricated "results")
 
-If a section cannot be fetched live — no key, invalid key, rate limit (429),
-or network failure — that section falls back to `data/sample_data.json`.
-Sample entries are **fictional and labelled as such everywhere**: names like
-"Example Solana Token A (SAMPLE)", pools like "SAMPLEA / SOL (SAMPLE POOL)",
-a ⚠ SAMPLE DATA badge on the section, and a banner across the top of the
-page. The API response also reports per-section provenance
-(`meta.sources`, `meta.mode` = `live` / `mixed` / `sample`, plus the error
-that caused any fallback), so sample numbers can never silently pass as
-market data. Set `FORCE_SAMPLE_DATA=1` to preview this mode on demand.
+The **pools section never falls back to fictional sample pools** in normal
+operation. GeckoTerminal's keyless API is rate-limited (429) fairly often,
+so pools use, in order: fresh real data (5-minute cache,
+`POOLS_CACHE_TTL_SECONDS`); clearly-labelled **stale** real data
+(stale-while-error up to 6 hours, `POOLS_STALE_MAX_SECONDS`, shown with its
+fetch timestamp and a STALE badge — never as LIVE); or an explicit
+**unavailable** state (empty list + bilingual notice) when no real cache
+exists, e.g. right after a restart during a rate-limit window. After a
+429 the upstream is left alone for a cooldown (`UPSTREAM_COOLDOWN_SECONDS`,
+default 120s, `Retry-After` honoured) instead of being retried by every
+visitor. `meta.pools` in the API reports `status`
+(`live`/`stale`/`unavailable`/`sample`), `fetched_at`, and `age_seconds`.
+
+CoinGecko sections that cannot be fetched live still fall back to
+`data/sample_data.json`, fictional and labelled SAMPLE everywhere (badge,
+banner, `meta.sources`). Fictional sample pools appear only under explicit
+`FORCE_SAMPLE_DATA=1` (offline UI testing/screenshots).
 
 ## Architecture
 
@@ -167,8 +175,9 @@ server.py  (Python stdlib only, binds 127.0.0.1 by default)
    ├─ CoinGecko API      categories · solana-ecosystem markets · trending
    ├─ GeckoTerminal API  Solana new_pools (pages 1–2, de-duplicated)
    ├─ risk_assessment()  transparent red-flag heuristic
-   ├─ 60s in-memory cache, concurrent section fetch, 8s upstream timeout
-   └─ per-section fallback → data/sample_data.json (labelled SAMPLE)
+   ├─ in-memory cache (60s CoinGecko / 5min pools), concurrent fetch, 8s timeout
+   ├─ pools: stale-labelled real cache (≤6h) or explicit unavailable state
+   └─ CoinGecko sections: fallback → data/sample_data.json (labelled SAMPLE)
 ```
 
 Local API endpoints: `/api/health`, `/api/overview`, `/api/categories`,

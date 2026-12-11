@@ -15,9 +15,14 @@ Data sources
   change, transaction counts. This is the substantive Solana integration:
   every pool shown is a real Solana on-chain pool when live data loads.
 
-Graceful degradation: any section that cannot be fetched live (no key,
-rate limit, network error) falls back to clearly-labelled SAMPLE data
-from data/sample_data.json, and the response says so per-section.
+Graceful degradation: CoinGecko sections that cannot be fetched live
+fall back to clearly-labelled SAMPLE data. The pools section NEVER
+falls back to fictional sample pools in normal operation: it serves
+fresh real data, clearly-labelled stale real data (stale-while-error,
+max 6h, with its fetch timestamp), or an explicit "unavailable"
+state with an empty list when GeckoTerminal is rate-limited/down and
+no real cache exists. Fictional sample pools appear only when
+FORCE_SAMPLE_DATA is explicitly set (offline UI testing).
 Nothing here is financial advice; risk scores are a transparent
 heuristic for triage, not a recommendation to buy or sell anything.
 """
@@ -25,6 +30,7 @@ heuristic for triage, not a recommendation to buy or sell anything.
 import json
 import os
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -55,7 +61,26 @@ CG_BASE = (
 )
 GT_BASE = "https://api.geckoterminal.com/api/v2"
 
-_cache = {}  # url -> (expires_at, payload)
+# Pools (keyless GeckoTerminal) politeness / degradation knobs.
+# Successful pool responses are cached 5 min so page views do not each
+# hit the upstream; on upstream failure real cached data may be served
+# stale for up to 6h (labelled stale with its timestamp, never "live");
+# after a failure the upstream is left alone for a cooldown period
+# instead of being retried by every visitor (respects rate limits).
+POOLS_CACHE_TTL = int(os.environ.get("POOLS_CACHE_TTL_SECONDS", "300"))
+POOLS_STALE_MAX = int(os.environ.get("POOLS_STALE_MAX_SECONDS", str(6 * 3600)))
+UPSTREAM_COOLDOWN = int(os.environ.get("UPSTREAM_COOLDOWN_SECONDS", "120"))
+DEFAULT_STALE_MAX = 900  # CoinGecko sections: stale-if-error <=15 min
+
+_cache = {}  # url -> {"expires_at": epoch, "fetched_at": epoch, "payload": ...}
+_failures = {}  # url -> {"retry_not_before": epoch, "error": Exception}
+_url_locks = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(url):
+    with _locks_guard:
+        return _url_locks.setdefault(url, threading.Lock())
 
 
 def load_env_file():
@@ -89,51 +114,95 @@ PORT = int(os.environ.get("PORT", PORT))
 FORCE_SAMPLE = os.environ.get("FORCE_SAMPLE_DATA", "").strip() in ("1", "true", "yes")
 
 
-def fetch_json(url, headers=None):
-    """GET JSON with a small in-memory cache. Raises on any failure.
+def fetch_json_meta(url, headers=None, ttl=None, stale_max=DEFAULT_STALE_MAX):
+    """GET JSON with cache, throttling and honest stale-while-error.
 
-    Retries transient failures (429 / 5xx / timeouts) with backoff, and
-    serves a recently cached real payload (<=15 min old) if the upstream
-    still fails, so one rate-limited request does not flip a whole
-    section to fictional sample data.
+    Returns (payload, fetched_at_epoch, served_stale).
+    - Fresh cache (within ttl): returned without touching upstream.
+    - 429: never retried in a tight loop; upstream is left alone for a
+      cooldown (Retry-After honoured, clamped), during which callers
+      get stale real data if available, else the original error.
+    - 5xx / timeout / network: one retry after a short backoff.
+    - On failure, real cached data up to stale_max old is returned with
+      served_stale=True so callers can label it (never as live).
+    - Concurrent requests for the same URL share one upstream call.
+    Raises the upstream error when no usable real data exists.
     """
-    now = time.time()
-    hit = _cache.get(url)
-    if hit and hit[0] > now:
-        return hit[1]
-    last_exc = None
-    for attempt in range(3):
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "long-tail-radar/0.1 (hackathon MVP)",
-                **(headers or {}),
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            _cache[url] = (time.time() + CACHE_TTL, payload)
-            return payload
-        except Exception as exc:  # HTTPError, URLError, timeout, bad JSON
-            last_exc = exc
-            status = getattr(exc, "code", None)
-            if status is not None and status != 429 and status < 500:
-                break  # permanent client error: retrying will not help
-            if attempt < 2:
-                delay = 1.0 * (attempt + 1) ** 2  # 1s, then 4s
-                retry_after = None
-                hdrs = getattr(exc, "headers", None)
-                if hdrs is not None:
-                    try:
-                        retry_after = float(hdrs.get("Retry-After"))
-                    except (TypeError, ValueError):
-                        retry_after = None
-                time.sleep(min(retry_after or delay, 6.0))
-    if hit and hit[0] > now - 900:  # stale-if-error: real data, <=15 min old
-        return hit[1]
-    raise last_exc
+    ttl = CACHE_TTL if ttl is None else ttl
+    with _lock_for(url):
+        now = time.time()
+        hit = _cache.get(url)
+        if hit and hit["expires_at"] > now:
+            return hit["payload"], hit["fetched_at"], False
+        failure = _failures.get(url)
+        if failure and failure["retry_not_before"] > now:
+            if hit and now - hit["fetched_at"] <= stale_max:
+                return hit["payload"], hit["fetched_at"], True
+            raise failure["error"]
+        last_exc = None
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": "long-tail-radar/0.1 (hackathon MVP)",
+                    **(headers or {}),
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                fetched_at = time.time()
+                _cache[url] = {
+                    "expires_at": fetched_at + ttl,
+                    "fetched_at": fetched_at,
+                    "payload": payload,
+                }
+                _failures.pop(url, None)
+                return payload, fetched_at, False
+            except Exception as exc:  # HTTPError, URLError, timeout, bad JSON
+                last_exc = exc
+                status = getattr(exc, "code", None)
+                if status == 429:
+                    retry_after = None
+                    hdrs = getattr(exc, "headers", None)
+                    if hdrs is not None:
+                        try:
+                            retry_after = float(hdrs.get("Retry-After"))
+                        except (TypeError, ValueError):
+                            retry_after = None
+                    cooldown = max(UPSTREAM_COOLDOWN, retry_after or 0)
+                    cooldown = min(cooldown, 1800)
+                    _failures[url] = {
+                        "retry_not_before": time.time() + cooldown,
+                        "error": exc,
+                    }
+                    break  # do not hammer a rate-limited upstream
+                if status is not None and status < 500:
+                    _failures[url] = {
+                        "retry_not_before": time.time() + UPSTREAM_COOLDOWN,
+                        "error": exc,
+                    }
+                    break  # permanent client error: retrying will not help
+                if attempt == 0:
+                    time.sleep(1.0)  # transient 5xx/timeout: one retry
+        if last_exc is not None and getattr(last_exc, "code", None) != 429:
+            _failures[url] = {
+                "retry_not_before": time.time() + UPSTREAM_COOLDOWN,
+                "error": last_exc,
+            }
+        hit = _cache.get(url)
+        if hit and time.time() - hit["fetched_at"] <= stale_max:
+            return hit["payload"], hit["fetched_at"], True
+        raise last_exc
+
+
+def fetch_json(url, headers=None, ttl=None, stale_max=DEFAULT_STALE_MAX):
+    """Payload-only wrapper around fetch_json_meta (CoinGecko sections)."""
+    payload, _fetched_at, _stale = fetch_json_meta(
+        url, headers, ttl=ttl, stale_max=stale_max
+    )
+    return payload
 
 
 def cg_headers():
@@ -324,18 +393,33 @@ def risk_assessment(pool):
 
 
 def fetch_pools():
-    """New Solana pools from GeckoTerminal (keyless public API)."""
+    """New Solana pools from GeckoTerminal (keyless public API).
+
+    Returns (rows, meta) where meta carries the oldest page fetch
+    timestamp, whether any page was served stale, and a partial-page
+    error if page 2 failed. Raises when no real pool data is usable;
+    callers turn that into an explicit unavailable state — fictional
+    sample pools are never substituted here.
+    """
     entries = []
+    fetched_ats = []
+    any_stale = False
+    partial_error = None
     for page in (1, 2):  # two pages: newest pools skew to seconds-old dust
         try:
-            raw = fetch_json(
+            raw, fetched_at, stale = fetch_json_meta(
                 f"{GT_BASE}/networks/solana/new_pools?page={page}",
                 {"Accept": "application/json;version=20230302"},
+                ttl=POOLS_CACHE_TTL,
+                stale_max=POOLS_STALE_MAX,
             )
             entries.extend(raw.get("data") or [])
-        except Exception:
+            fetched_ats.append(fetched_at)
+            any_stale = any_stale or stale
+        except Exception as exc:
             if page == 1:
                 raise
+            partial_error = f"{type(exc).__name__}: {exc}"
             break
     now = datetime.now(timezone.utc)
     rows = []
@@ -388,7 +472,16 @@ def fetch_pools():
         rows.append(pool)
     if not rows:
         raise ValueError("empty new_pools response")
-    return rows
+    oldest = min(fetched_ats) if fetched_ats else time.time()
+    meta = {
+        "status": "stale" if any_stale else "live",
+        "stale": any_stale,
+        "fetched_at": datetime.fromtimestamp(oldest, timezone.utc).isoformat(),
+        "age_seconds": max(0, int(time.time() - oldest)),
+        "partial": partial_error is not None,
+        "error": partial_error,
+    }
+    return rows, meta
 
 
 def section(name, fetcher, sample_key):
@@ -406,24 +499,61 @@ def section(name, fetcher, sample_key):
         return data, "sample", reason
 
 
+def pools_section():
+    """Pools with honest degradation: live / stale / unavailable.
+
+    Fictional sample pools are returned ONLY under explicit
+    FORCE_SAMPLE_DATA (offline UI testing), never as a silent
+    fallback for rate limits or upstream failures.
+    Returns (rows, source, error, meta).
+    """
+    if FORCE_SAMPLE:
+        data = sample()["pools"]
+        for pool in data:
+            pool.update(risk_assessment(pool))
+        meta = {
+            "status": "sample",
+            "stale": False,
+            "fetched_at": None,
+            "age_seconds": None,
+            "partial": False,
+            "error": "FORCE_SAMPLE_DATA is set (demo/testing)",
+        }
+        return data, "sample", meta["error"], meta
+    try:
+        rows, meta = fetch_pools()
+        return rows, meta["status"], meta["error"], meta
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        meta = {
+            "status": "unavailable",
+            "stale": False,
+            "fetched_at": None,
+            "age_seconds": None,
+            "partial": False,
+            "error": reason,
+        }
+        return [], "unavailable", reason, meta
+
+
 def build_overview():
     # Fetch sections concurrently so one slow upstream cannot stall the page.
     jobs = {
         "categories": (fetch_categories, "categories"),
         "solana_coins": (fetch_solana_coins, "solana_coins"),
         "trending": (fetch_trending, "trending"),
-        "pools": (fetch_pools, "pools"),
     }
     with ThreadPoolExecutor(max_workers=4) as pool_exec:
         futures = {
             name: pool_exec.submit(section, name, fetcher, sample_key)
             for name, (fetcher, sample_key) in jobs.items()
         }
+        pools_future = pool_exec.submit(pools_section)
         results = {name: fut.result() for name, fut in futures.items()}
+        pools, pool_src, pool_err, pool_meta = pools_future.result()
     categories, cat_src, cat_err = results["categories"]
     coins, coin_src, coin_err = results["solana_coins"]
     trending, trend_src, trend_err = results["trending"]
-    pools, pool_src, pool_err = results["pools"]
 
     sources = {
         "categories": cat_src,
@@ -442,7 +572,12 @@ def build_overview():
         if v
     }
     live_count = sum(1 for v in sources.values() if v == "live")
-    mode = "live" if live_count == len(sources) else ("sample" if live_count == 0 else "mixed")
+    sample_count = sum(1 for v in sources.values() if v == "sample")
+    mode = (
+        "live"
+        if live_count == len(sources)
+        else ("sample" if sample_count == len(sources) else "mixed")
+    )
 
     liqs = [p["reserve_in_usd"] for p in pools if p.get("reserve_in_usd")]
     high_risk = [p for p in pools if p.get("risk_level") in ("high", "extreme")]
@@ -459,6 +594,10 @@ def build_overview():
             "mode": mode,
             "sources": sources,
             "errors": errors,
+            # Pools freshness: status live|stale|unavailable|sample,
+            # fetched_at/age_seconds describe the real pool data shown
+            # (null when unavailable); stale data is never labelled live.
+            "pools": pool_meta,
             "coingecko_key_configured": bool(CG_KEY),
             "coingecko_plan": CG_PLAN if CG_KEY else None,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -563,7 +702,7 @@ def main():
         "CoinGecko key: "
         + (f"configured ({CG_PLAN} plan)" if CG_KEY else "NOT set — CoinGecko sections will try keyless, then fall back to labelled SAMPLE data")
     )
-    print("Solana pools: GeckoTerminal public API (keyless), sample fallback if unreachable.")
+    print("Solana pools: GeckoTerminal public API (keyless); stale-labelled cache or explicit unavailable state if rate-limited — never fictional sample pools.")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
