@@ -30,6 +30,7 @@ heuristic for triage, not a recommendation to buy or sell anything.
 import json
 import os
 import statistics
+import sys
 import threading
 import time
 import urllib.error
@@ -76,6 +77,38 @@ _cache = {}  # url -> {"expires_at": epoch, "fetched_at": epoch, "payload": ...}
 _failures = {}  # url -> {"retry_not_before": epoch, "error": Exception}
 _url_locks = {}
 _locks_guard = threading.Lock()
+MAX_UPSTREAM_BYTES = 2_000_000
+
+# --- HTTP hardening (security audit 2026-12-12) ---
+CSP = ("default-src 'self'; script-src 'self'; "
+       "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+       "connect-src 'self'; font-src 'self' data:; object-src 'none'; "
+       "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+SECURITY_HEADERS = [
+    ("Content-Security-Policy", CSP),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+]
+_rate = {}  # ip -> [timestamps]
+_rate_lock = threading.Lock()
+RATE_LIMIT = 60  # API requests per IP per minute
+
+
+def rate_limited(ip):
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate.get(ip, []) if now - t < 60]
+        hits.append(now)
+        _rate[ip] = hits
+        if len(_rate) > 10000:
+            _rate.clear()
+            _rate[ip] = hits
+        return len(hits) > RATE_LIMIT
+
+
+def log_error(context, exc):
+    print(f"[error] {context}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 def _lock_for(url):
@@ -151,7 +184,10 @@ def fetch_json_meta(url, headers=None, ttl=None, stale_max=DEFAULT_STALE_MAX):
             )
             try:
                 with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
+                    body = resp.read(MAX_UPSTREAM_BYTES + 1)
+                if len(body) > MAX_UPSTREAM_BYTES:
+                    raise ValueError("upstream response too large")
+                payload = json.loads(body.decode("utf-8"))
                 fetched_at = time.time()
                 _cache[url] = {
                     "expires_at": fetched_at + ttl,
@@ -232,7 +268,7 @@ def num(value):
 
 def fetch_categories():
     url = f"{CG_BASE}/coins/categories?order=market_cap_desc"
-    raw = fetch_json(url, cg_headers())
+    raw, fetched_at, stale = fetch_json_meta(url, cg_headers())
     rows = []
     for c in raw[:12]:
         rows.append(
@@ -248,7 +284,7 @@ def fetch_categories():
         )
     if not rows:
         raise ValueError("empty categories response")
-    return rows
+    return rows, fetched_at, stale
 
 
 def fetch_solana_coins():
@@ -263,7 +299,7 @@ def fetch_solana_coins():
             "price_change_percentage": "24h,7d",
         }
     )
-    raw = fetch_json(f"{CG_BASE}/coins/markets?{qs}", cg_headers())
+    raw, fetched_at, stale = fetch_json_meta(f"{CG_BASE}/coins/markets?{qs}", cg_headers())
     rows = []
     for c in raw:
         spark = ((c.get("sparkline_in_7d") or {}).get("price")) or []
@@ -292,11 +328,11 @@ def fetch_solana_coins():
         )
     if not rows:
         raise ValueError("empty solana-ecosystem response")
-    return rows
+    return rows, fetched_at, stale
 
 
 def fetch_trending():
-    raw = fetch_json(f"{CG_BASE}/search/trending", cg_headers())
+    raw, fetched_at, stale = fetch_json_meta(f"{CG_BASE}/search/trending", cg_headers())
     rows = []
     for entry in (raw.get("coins") or [])[:10]:
         item = entry.get("item") or {}
@@ -317,7 +353,7 @@ def fetch_trending():
         )
     if not rows:
         raise ValueError("empty trending response")
-    return rows
+    return rows, fetched_at, stale
 
 
 def risk_assessment(pool):
@@ -419,7 +455,8 @@ def fetch_pools():
         except Exception as exc:
             if page == 1:
                 raise
-            partial_error = f"{type(exc).__name__}: {exc}"
+            log_error("pools page 2 failed (partial data)", exc)
+            partial_error = "upstream_unavailable"
             break
     now = datetime.now(timezone.utc)
     rows = []
@@ -485,18 +522,24 @@ def fetch_pools():
 
 
 def section(name, fetcher, sample_key):
-    """Run a fetcher; on any failure return labelled sample data."""
+    """Run a fetcher; return (data, source, error_code, fetched_at).
+
+    source is live / stale / sample — stale real data is never
+    labelled live (audit R4). Error detail goes to the server log;
+    clients only see a code (audit R2).
+    """
     try:
         if FORCE_SAMPLE:
             raise RuntimeError("FORCE_SAMPLE_DATA is set (demo/testing)")
-        return fetcher(), "live", None
+        data, fetched_at, stale = fetcher()
+        return data, ("stale" if stale else "live"), None, fetched_at
     except Exception as exc:  # network, HTTP, parse — all degrade the same way
-        reason = f"{type(exc).__name__}: {exc}"
+        log_error(f"section {name} fell back to SAMPLE", exc)
         data = sample()[sample_key]
         if sample_key == "pools":
             for pool in data:
                 pool.update(risk_assessment(pool))
-        return data, "sample", reason
+        return data, "sample", "upstream_unavailable", None
 
 
 def pools_section():
@@ -517,23 +560,23 @@ def pools_section():
             "fetched_at": None,
             "age_seconds": None,
             "partial": False,
-            "error": "FORCE_SAMPLE_DATA is set (demo/testing)",
+            "error": None,
         }
-        return data, "sample", meta["error"], meta
+        return data, "sample", None, meta
     try:
         rows, meta = fetch_pools()
         return rows, meta["status"], meta["error"], meta
     except Exception as exc:
-        reason = f"{type(exc).__name__}: {exc}"
+        log_error("pools unavailable", exc)
         meta = {
             "status": "unavailable",
             "stale": False,
             "fetched_at": None,
             "age_seconds": None,
             "partial": False,
-            "error": reason,
+            "error": "upstream_unavailable",
         }
-        return [], "unavailable", reason, meta
+        return [], "unavailable", "upstream_unavailable", meta
 
 
 def build_overview():
@@ -551,9 +594,9 @@ def build_overview():
         pools_future = pool_exec.submit(pools_section)
         results = {name: fut.result() for name, fut in futures.items()}
         pools, pool_src, pool_err, pool_meta = pools_future.result()
-    categories, cat_src, cat_err = results["categories"]
-    coins, coin_src, coin_err = results["solana_coins"]
-    trending, trend_src, trend_err = results["trending"]
+    categories, cat_src, cat_err, cat_at = results["categories"]
+    coins, coin_src, coin_err, coin_at = results["solana_coins"]
+    trending, trend_src, trend_err, trend_at = results["trending"]
 
     sources = {
         "categories": cat_src,
@@ -578,6 +621,13 @@ def build_overview():
         if live_count == len(sources)
         else ("sample" if sample_count == len(sources) else "mixed")
     )
+    # Honest freshness: meta.fetched_at is the oldest real section
+    # fetch time shown, not "now" (audit R4).
+    real_ats = [t for t in (cat_at, coin_at, trend_at) if t]
+    if pool_meta.get("fetched_at"):
+        real_ats.append(
+            datetime.fromisoformat(pool_meta["fetched_at"]).timestamp())
+    oldest_real = min(real_ats) if real_ats else None
 
     liqs = [p["reserve_in_usd"] for p in pools if p.get("reserve_in_usd")]
     high_risk = [p for p in pools if p.get("risk_level") in ("high", "extreme")]
@@ -598,9 +648,11 @@ def build_overview():
             # fetched_at/age_seconds describe the real pool data shown
             # (null when unavailable); stale data is never labelled live.
             "pools": pool_meta,
-            "coingecko_key_configured": bool(CG_KEY),
-            "coingecko_plan": CG_PLAN if CG_KEY else None,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "fetched_at": (
+                datetime.fromtimestamp(oldest_real, timezone.utc).isoformat()
+                if oldest_real
+                else datetime.now(timezone.utc).isoformat()
+            ),
             "attribution": "Data provided by CoinGecko and GeckoTerminal",
             "disclaimer": "For research and education only. Not financial advice.",
         },
@@ -628,10 +680,20 @@ CONTENT_TYPES = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LongTailRadar/0.1"
+    server_version = "Server"
+    sys_version = ""
+    timeout = 15  # drop slow/stalled connections (slowloris guard)
 
     def log_message(self, fmt, *args):  # keep terminal readable
         print(f"{self.address_string()} - {fmt % args}")
+
+    def client_ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[0].strip() or self.client_address[0]
+
+    def send_security_headers(self):
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
 
     def send_json(self, payload, status=200):
         body = json.dumps(payload).encode("utf-8")
@@ -639,21 +701,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/api/") and rate_limited(self.client_ip()):
+            return self.send_json({"error": "rate_limited"}, status=429)
         if path == "/api/health":
-            return self.send_json(
-                {
-                    "ok": True,
-                    "service": "long-tail-radar",
-                    "coingecko_key_configured": bool(CG_KEY),
-                    "coingecko_plan": CG_PLAN if CG_KEY else None,
-                }
-            )
+            return self.send_json({"ok": True})
         if path == "/api/overview":
             return self.send_json(build_overview())
         if path in ("/api/categories", "/api/solana-coins", "/api/trending", "/api/pools"):
@@ -681,16 +738,14 @@ class Handler(BaseHTTPRequestHandler):
         target = (STATIC / path.lstrip("/")).resolve()
         if STATIC.resolve() not in target.parents and target != STATIC.resolve():
             return self.send_json({"error": "forbidden"}, status=403)
-        if not target.is_file():
+        if not target.is_file() or target.suffix not in CONTENT_TYPES:
             return self.send_json({"error": "not found"}, status=404)
         body = target.read_bytes()
         self.send_response(200)
-        self.send_header(
-            "Content-Type",
-            CONTENT_TYPES.get(target.suffix, "application/octet-stream"),
-        )
+        self.send_header("Content-Type", CONTENT_TYPES[target.suffix])
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
